@@ -187,6 +187,17 @@ def read_unconsolidated_memories() -> dict:
     return {"memories": memories, "count": len(memories)}
 
 
+def _existing_memory_ids(db: sqlite3.Connection, ids: list[int]) -> set[int]:
+    """Return the subset of `ids` that exist in the memories table."""
+    if not ids:
+        return set()
+    placeholders = ",".join("?" * len(ids))
+    rows = db.execute(
+        f"SELECT id FROM memories WHERE id IN ({placeholders})", list(ids)
+    ).fetchall()
+    return {row["id"] for row in rows}
+
+
 def store_consolidation(
     source_ids: list[int],
     summary: str,
@@ -195,6 +206,13 @@ def store_consolidation(
 ) -> dict:
     """Store a consolidation result and mark source memories as consolidated.
 
+    Every memory ID cited by the model is validated against the database
+    before anything is written (a "citation gate"). Without this, a
+    hallucinated ID would be stored in the consolidation record forever and
+    could leave dangling `connections` links pointing at memories that do
+    not exist. Rejections are returned to the agent as a structured error so
+    it can re-read its sources and retry with real IDs.
+
     Args:
         source_ids: List of memory IDs that were consolidated.
         summary: A synthesized summary across all source memories.
@@ -202,9 +220,29 @@ def store_consolidation(
         connections: List of dicts with 'from_id', 'to_id', 'relationship'.
 
     Returns:
-        dict with confirmation.
+        dict with confirmation, or a rejection listing the invalid IDs.
     """
     db = get_db()
+
+    # Citation gate: every referenced ID must exist before anything is written.
+    cited: set[int] = set(source_ids)
+    for conn in connections:
+        for key in ("from_id", "to_id"):
+            if conn.get(key):
+                cited.add(conn[key])
+    invalid = sorted(cited - _existing_memory_ids(db, sorted(cited)))
+    if invalid:
+        db.close()
+        log.warning(f"⛔ Consolidation rejected — cited nonexistent memory IDs: {invalid}")
+        return {
+            "status": "rejected",
+            "invalid_ids": invalid,
+            "message": (
+                "These memory IDs do not exist. Only cite IDs returned by "
+                "read_unconsolidated_memories or read_all_memories, then retry."
+            ),
+        }
+
     now = datetime.now(timezone.utc).isoformat()
     db.execute(
         "INSERT INTO consolidations (source_ids, summary, insight, created_at) VALUES (?, ?, ?, ?)",
@@ -351,6 +389,8 @@ def build_agents():
             "4. Create a synthesized summary and one key insight\n"
             "5. Call store_consolidation with source_ids, summary, insight, and connections\n\n"
             "Connections: list of dicts with 'from_id', 'to_id', 'relationship' keys.\n"
+            "Only use memory IDs returned by read_unconsolidated_memories — never invent IDs.\n"
+            "If store_consolidation rejects your IDs, re-read the memories and retry.\n"
             "Think deeply about cross-cutting patterns."
         ),
         tools=[read_unconsolidated_memories, store_consolidation],
